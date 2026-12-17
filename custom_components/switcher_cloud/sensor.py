@@ -26,7 +26,6 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.helpers.typing import UNDEFINED
 
 from .coordinator import SwitcherCloudConfigEntry, SwitcherCloudCoordinator
 from .devices import ENERGY_FAMILIES, Family
@@ -193,10 +192,10 @@ def _migrate_power_sensors(hass: HomeAssistant, entry: SwitcherCloudConfigEntry)
                 swap = False
         # The amps sensor's unique id is what the watts one needs, so free it first.
         registry.async_update_entity(old_amps.entity_id, new_unique_id=f"{stem}_current",
-                                     new_entity_id=amps_id if swap else UNDEFINED)
+                                     **({"new_entity_id": amps_id} if swap else {}))
         if old_watts is not None:
             registry.async_update_entity(old_watts.entity_id, new_unique_id=f"{stem}_power",
-                                         new_entity_id=old_amps.entity_id if swap else UNDEFINED)
+                                         **({"new_entity_id": old_amps.entity_id} if swap else {}))
         _LOGGER.info("migrated power sensors for %s: amps -> %s, watts -> %s",
                      stem, amps_id, old_amps.entity_id if swap else watts_id)
 

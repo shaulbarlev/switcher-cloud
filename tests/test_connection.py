@@ -405,3 +405,113 @@ def test_stopped_client_does_not_restart_listener(monkeypatch):
         else:
             raise AssertionError("expected SwitcherApiError")
     assert started == []
+
+
+def test_session_dropped_by_the_coordinator_logs_in_again(monkeypatch):
+    # F1: TCP open, server answers, session useless: drop_session() makes the
+    # listener log in again; with no logged-in socket it touches nothing
+    monkeypatch.setattr(api, "RETRY_FIRST", 0.05, raising=False)
+    srv = FakeCloud(dead_after_replies=10**6); srv.start()
+    c = _client(srv.port)
+    try:
+        c.drop_session()                         # nothing logged in: a no-op
+        assert c._listener is None
+        assert c.get_devices() == []
+        c.drop_session()
+        devices_, _ = _wait_devices(c, 5)
+        assert devices_ == [] and srv.logins == 2
+    finally:
+        c.stop_listener(); srv.stop.set()
+
+
+def test_stop_during_connect_closes_the_late_socket(monkeypatch):
+    # F2: stop_listener() while the thread is inside create_connection finds
+    # no socket; the one that connect() then logs in on must still be closed
+    monkeypatch.setattr(api, "HEARTBEAT_INTERVAL", 0.3)
+    srv = FakeCloud(dead_after_replies=10**6); srv.start()
+    c = _client(srv.port)
+    real = socket.create_connection
+    connecting, go = threading.Event(), threading.Event()
+
+    def slow(*a, **kw):
+        connecting.set()
+        go.wait(5)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(api.socket, "create_connection", slow)
+    try:
+        c.start_listener()
+        assert connecting.wait(5)
+        c.stop_listener()
+        go.set()
+        c._listener.join(5)
+        assert not c._listener.is_alive()
+        assert srv.logins == 1                   # it did log in after the stop
+        assert c._sock is None, "logged-in socket left open after stop"
+    finally:
+        go.set(); c.stop_listener(); srv.stop.set()
+
+
+class _Alive:
+    def is_alive(self):
+        return True
+
+
+class _ReplyingSock:
+    """A socket whose reply is in before sendall() returns."""
+
+    def __init__(self, c):
+        self.c, self.sent = c, []
+
+    def sendall(self, pkt):
+        self.sent.append(pkt)
+        p = api.parse_packet(pkt)
+        self.c._dispatch(api.parse_packet(
+            api.build_packet(p["cmd"], b'{"DevList":[]}', p["serial"], 0x1234)))
+
+
+def test_read_params_never_sent_before_login(monkeypatch):
+    # F3: reconnect still in progress when the wait runs out: no 0x0E02 on
+    # the socket that has not logged in
+    monkeypatch.setattr(api, "__package__", "_pkg")
+    monkeypatch.setitem(sys.modules, "_pkg.devices", devices)
+    c = _client(1)
+    c._listener = _Alive()
+    c._sock = sock = _ReplyingSock(c)
+    try:
+        c.read_params(b"", timeout=0.2)
+    except api.SwitcherApiError:
+        pass
+    else:
+        raise AssertionError("expected SwitcherApiError")
+    assert sock.sent == []
+
+
+def test_reply_faster_than_the_sender_is_not_lost():
+    # the reply queue is registered before the packet leaves
+    c = _client(1)
+    c._listener = _Alive()
+    c._sock = _ReplyingSock(c)
+    c._ready.set()
+    assert c.request(0x1343, b"", timeout=1)["body"] == b'{"DevList":[]}'
+    assert c._pending == {}
+
+
+def test_wall_clock_step_is_not_a_dead_session(monkeypatch):
+    # F8: an NTP step forward must not look like DEAD_AFTER seconds of silence
+    monkeypatch.setattr(api, "DEAD_AFTER", 3)
+    monkeypatch.setattr(api, "HEARTBEAT_INTERVAL", 0.3)
+    srv = FakeCloud(dead_after_replies=10**6); srv.start()
+    c = _client(srv.port)
+    real, skew = time.time, {"s": 0.0}
+    monkeypatch.setattr(api.time, "time", lambda: real() + skew["s"])
+    try:
+        assert c.get_devices() == []
+        skew["s"] = 1000.0
+        end = time.monotonic() + 1.2             # a few idle heartbeats
+        while time.monotonic() < end:
+            time.sleep(0.1)
+        assert c.get_devices() == []
+        assert srv.logins == 1 and c.stats["reconnects"] == 0 and not c.stats["last_error"]
+    finally:
+        c.stop_listener(); srv.stop.set()

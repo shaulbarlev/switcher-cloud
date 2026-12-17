@@ -40,7 +40,10 @@ class SwitcherCloudWaterHeater(SwitcherCloudEntity, WaterHeaterEntity):
     _attr_supported_features = (
         WaterHeaterEntityFeature.OPERATION_MODE | WaterHeaterEntityFeature.ON_OFF
     )
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS   # required by the base class
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS     # required by the base class
+    if not hasattr(WaterHeaterEntity, "native_temperature_unit"):
+        # Older HA reads this name; newer HA deprecates it (Final), so never set it there.
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(self, coordinator: SwitcherCloudCoordinator, did: str) -> None:
         super().__init__(coordinator, did)

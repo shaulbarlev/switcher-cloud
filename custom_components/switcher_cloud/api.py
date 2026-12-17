@@ -263,14 +263,17 @@ class SwitcherClient:
             if not chunk:
                 raise ConnectionError("closed during body")
             rest += chunk
-        self._last_rx = time.time()
-        self.stats["last_rx"] = self._last_rx
+        self._last_rx = time.monotonic()         # monotonic: a clock step is not silence
+        self.stats["last_rx"] = time.time()
         return hdr + rest
 
     def _raw_send(self, cmd: int, body: bytes, *, encrypted: bool = True,
                   version: bytes = b"\x03\x05", control: int = 0,
-                  relation_id: bytes | None = None) -> int:
-        """Send one packet; returns the serial used (for reply matching)."""
+                  relation_id: bytes | None = None,
+                  reply_to: queue.Queue | None = None) -> int:
+        """Send one packet; returns the serial used (for reply matching).
+        `reply_to` is registered for that serial before the packet goes out,
+        so a reply can never arrive ahead of its queue."""
         s = self._sock
         if s is None:                      # close() can race in between the caller's check and this read
             raise ConnectionError("not connected")
@@ -281,7 +284,13 @@ class SwitcherClient:
                            relation_id=relation_id if relation_id is not None
                            else struct.pack("<I", self.uid).ljust(6, b"\x00"),
                            timestamp=int(time.time()), version=version)
-        s.sendall(pkt)
+        if reply_to is not None:
+            self._pending[serial] = reply_to
+        try:
+            s.sendall(pkt)
+        except BaseException:
+            self._pending.pop(serial, None)
+            raise
         return serial
 
     def connect(self) -> None:
@@ -372,65 +381,70 @@ class SwitcherClient:
         by _backoff."""
         refusals = 0
         reconnects = 0
-        while not self._stopping.is_set():
-            try:
-                s = self._sock
-                if s is None:
-                    self.connect()
+        try:
+            while not self._stopping.is_set():
+                try:
                     s = self._sock
-                    if reconnects:
-                        _LOGGER.warning("switcher connection re-established after %s attempt(s)", reconnects)
-                        self.stats["reconnects"] += 1
-                    reconnects = 0
-                    refusals = 0
-                    if self._on_reconnect:
-                        try:
-                            self._on_reconnect()
-                        except Exception:  # noqa: BLE001
-                            _LOGGER.exception("on_reconnect callback failed")
-                if s is None:               # closed by request() meanwhile
-                    continue
-                s.settimeout(HEARTBEAT_INTERVAL)
-                p = parse_packet(self._recv_packet())
-                self._dispatch(p)
-            except socket.timeout:
-                # Idle. The app's client gives up after two unanswered heartbeats;
-                # same here: if nothing at all has arrived for DEAD_AFTER seconds
-                # (our own polls reply within 60 s when healthy) the session is
-                # dead even though TCP looks open. Reconnect.
-                if self._last_rx and time.time() - self._last_rx > DEAD_AFTER:
+                    if s is None:
+                        self.connect()
+                        s = self._sock
+                        if reconnects:
+                            _LOGGER.warning("switcher connection re-established after %s attempt(s)", reconnects)
+                            self.stats["reconnects"] += 1
+                        reconnects = 0
+                        refusals = 0
+                        if self._on_reconnect:
+                            try:
+                                self._on_reconnect()
+                            except Exception:  # noqa: BLE001
+                                _LOGGER.exception("on_reconnect callback failed")
+                    if s is None:               # closed by request() meanwhile
+                        continue
+                    s.settimeout(HEARTBEAT_INTERVAL)
+                    p = parse_packet(self._recv_packet())
+                    self._dispatch(p)
+                except socket.timeout:
+                    # Idle. The app's client gives up after two unanswered heartbeats;
+                    # same here: if nothing at all has arrived for DEAD_AFTER seconds
+                    # (our own polls reply within 60 s when healthy) the session is
+                    # dead even though TCP looks open. Reconnect.
+                    if self._last_rx and time.monotonic() - self._last_rx > DEAD_AFTER:
+                        reconnects += 1
+                        delay = _backoff(RETRY_FIRST, RETRY_MAX, reconnects)
+                        self._on_lost(ConnectionError(
+                            f"no frame received for {int(time.monotonic() - self._last_rx)}s"),
+                            reconnects, delay)
+                        if self._stopping.wait(delay):
+                            break
+                        continue
+                    with self._send_lock, contextlib.suppress(OSError):
+                        if self._sock is not None:
+                            self._raw_send(0x1104, b"")   # heartbeat on idle
+                except SwitcherAuthError as err:
+                    # credentials rejected: stop retrying, surface to request()
+                    self.auth_error = err
+                    self.close()
+                    self._fail_pending(err)
+                    break
+                except Exception as err:  # noqa: BLE001
+                    if self._stopping.is_set():
+                        break
                     reconnects += 1
-                    delay = _backoff(RETRY_FIRST, RETRY_MAX, reconnects)
-                    self._on_lost(ConnectionError(
-                        f"no frame received for {int(time.time() - self._last_rx)}s"),
-                        reconnects, delay)
+                    if isinstance(err, SwitcherLoginRejected):
+                        if self.login_rejected is None or self.login_rejected[0] != err.errcode:
+                            self.login_rejected = (err.errcode, time.time())
+                            refusals = 0
+                        refusals += 1
+                        delay = _backoff(LOGIN_BACKOFF_FIRST, LOGIN_BACKOFF_MAX, refusals)
+                    else:
+                        delay = _backoff(RETRY_FIRST, RETRY_MAX, reconnects)
+                    self._on_lost(err, reconnects, delay)
                     if self._stopping.wait(delay):
                         break
-                    continue
-                with self._send_lock, contextlib.suppress(OSError):
-                    if self._sock is not None:
-                        self._raw_send(0x1104, b"")   # heartbeat on idle
-            except SwitcherAuthError as err:
-                # credentials rejected: stop retrying, surface to request()
-                self.auth_error = err
-                self.close()
-                self._fail_pending(err)
-                break
-            except Exception as err:  # noqa: BLE001
-                if self._stopping.is_set():
-                    break
-                reconnects += 1
-                if isinstance(err, SwitcherLoginRejected):
-                    if self.login_rejected is None or self.login_rejected[0] != err.errcode:
-                        self.login_rejected = (err.errcode, time.time())
-                        refusals = 0
-                    refusals += 1
-                    delay = _backoff(LOGIN_BACKOFF_FIRST, LOGIN_BACKOFF_MAX, refusals)
-                else:
-                    delay = _backoff(RETRY_FIRST, RETRY_MAX, reconnects)
-                self._on_lost(err, reconnects, delay)
-                if self._stopping.wait(delay):
-                    break
+        finally:
+            # stop_listener() during a connect finds no socket to close; the
+            # one this thread then opened must not outlive it, logged in.
+            self.close()
 
     def _on_lost(self, err: Exception, attempt: int = 1, delay: float = RETRY_FIRST) -> None:
         self.close()
@@ -484,8 +498,8 @@ class SwitcherClient:
             if self._stopping.is_set():
                 raise SwitcherApiError("client is stopped")
             self.start_listener()
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.auth_error:
                 raise self.auth_error
             # wait for a logged-in socket; never send on one that is still
@@ -497,10 +511,9 @@ class SwitcherClient:
                 with self._send_lock:
                     serial = self._raw_send(cmd, body, encrypted=encrypted,
                                             version=version, control=control,
-                                            relation_id=relation_id)
-                    self._pending[serial] = q
+                                            relation_id=relation_id, reply_to=q)
                 try:
-                    r = q.get(timeout=max(1, deadline - time.time()))
+                    r = q.get(timeout=max(1, deadline - time.monotonic()))
                 finally:
                     self._pending.pop(serial, None)
                 if isinstance(r, Exception):
@@ -532,6 +545,13 @@ class SwitcherClient:
                 self._listener is None or not self._listener.is_alive()):
             _LOGGER.warning("switcher listener was not running; starting it")
             self.start_listener()
+
+    def drop_session(self) -> None:
+        """Close a logged-in socket so the listener logs in again: for a session
+        the server still answers on but no longer serves. A connect in progress
+        is left alone, closing under it would only cost another login."""
+        if self._ready.is_set():
+            self.close()
 
     # -- high-level API ----------------------------------------------------------
     def get_devices(self) -> list[dict[str, Any]]:
@@ -634,15 +654,16 @@ class SwitcherClient:
             if self._stopping.is_set():
                 raise SwitcherApiError("client is stopped")
             self.start_listener()
-        deadline = time.time() + timeout
-        self._ready.wait(timeout=max(0.1, deadline - time.time()))
+        deadline = time.monotonic() + timeout
+        # like request(): never send on a socket that has not logged in yet
+        if not self._ready.wait(timeout=max(0.1, deadline - time.monotonic())):
+            raise SwitcherApiError("not connected")
         q: queue.Queue = queue.Queue(maxsize=2)
         with self._send_lock:
-            serial = self._raw_send(0x0E02, body, encrypted=False)
-            self._pending[serial] = q
+            serial = self._raw_send(0x0E02, body, encrypted=False, reply_to=q)
         try:
             while True:
-                msg = q.get(timeout=max(1, deadline - time.time()))
+                msg = q.get(timeout=max(1, deadline - time.monotonic()))
                 if isinstance(msg, Exception):
                     raise msg
                 if "payload" in msg:                   # the push carrying the values

@@ -169,7 +169,9 @@ class SwitcherCloudCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]])
             await self._set_switch(did, on, gang, run_seconds)
         finally:
             # Confirmed, failed or timed out: from here the device's own state rules.
-            if self.pending.pop(key, None) is not None:
+            # A newer command queued behind this one keeps its own pending state.
+            if self.pending.get(key) is on:
+                del self.pending[key]
                 self.async_update_listeners()
 
     async def _set_switch(self, did: str, on: bool, gang: int | None, run_seconds: int) -> None:
@@ -348,7 +350,10 @@ class SwitcherCloudCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]])
                 raise UpdateFailed(f"Switcher cloud refuses the login (errcode {rejected[0]})") from err
             # Reconnecting is the client's listener's job alone; a reset from
             # here used to close the socket under it and cost another login.
-            # Only a listener thread that died is restarted.
+            # A listener thread that died is restarted, and a logged-in session
+            # that keeps failing polls (alive on TCP, dead on the server) is
+            # dropped so the listener logs in again.
             if self._failures % RESET_AFTER_FAILURES == 0:
                 await self.hass.async_add_executor_job(self.client.ensure_listener)
+                await self.hass.async_add_executor_job(self.client.drop_session)
             raise UpdateFailed(str(err)) from err

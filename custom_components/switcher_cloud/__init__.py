@@ -40,7 +40,9 @@ async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: SwitcherCloudConfigEntry, device: dr.DeviceEntry
 ) -> bool:
     """Allow deleting a device from the UI once it is gone from the account."""
-    known = set((entry.runtime_data.data or {}).keys())
+    data = entry.runtime_data.data or {}
+    # mix panel lines are keyed DID_Ln but share one device under the bare DID
+    known = set(data) | {str(st.get("did")) for st in data.values()}
     return not any(
         ident[0] == DOMAIN and ident[1] in known for ident in device.identifiers
     )

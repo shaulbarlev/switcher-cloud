@@ -278,3 +278,89 @@ def test_restart_takes_a_genuinely_new_value(monkeypatch) -> None:
     clock2 = _restart(clock, -1, now, shift_mono=0, shift_wall=30)
     clock2.resync({"on": False}, 0)             # turned off while HA was down
     assert clock2.value() == 0
+
+
+async def test_failing_polls_on_a_live_session_drop_it(hass) -> None:
+    """F1: the server answers every poll with an errcode; only a new login helps."""
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+
+    from custom_components.switcher_cloud.api import SwitcherApiError
+
+    coord = await _coordinator(hass, on=False)
+    calls = []
+
+    class Kicked:
+        login_rejected = None
+
+        def poll(self):
+            raise SwitcherApiError("device list errcode=6")
+
+        def ensure_listener(self):
+            calls.append("ensure")
+
+        def drop_session(self):
+            calls.append("drop")
+
+    coord.client = Kicked()
+    for n in range(3):                                   # RESET_AFTER_FAILURES
+        assert calls == []
+        with pytest.raises(UpdateFailed, match="errcode=6"):
+            await coord._async_update_data()
+    assert calls == ["ensure", "drop"]
+
+
+async def test_queued_second_command_keeps_its_optimistic_state(hass: HomeAssistant) -> None:
+    """F4: ON then OFF before ON confirmed: ON finishing must not show ON again."""
+    import asyncio
+
+    coord = await _coordinator(hass, on=False)
+    gates = {True: asyncio.Event(), False: asyncio.Event()}
+
+    async def fake_set(did, on, gang, run_seconds):
+        await gates[on].wait()
+
+    coord._set_switch = fake_set
+    turn_on = hass.async_create_task(coord.async_set_switch(DID, True))
+    await asyncio.sleep(0)
+    turn_off = hass.async_create_task(coord.async_set_switch(DID, False))
+    await asyncio.sleep(0)
+    gates[True].set()
+    await turn_on
+    assert coord.pending.get((DID, 0)) is False         # OFF is still on its way
+    gates[False].set()
+    await turn_off
+    assert (DID, 0) not in coord.pending
+
+
+async def test_water_heater_reports_celsius(hass: HomeAssistant) -> None:
+    """F7: the base class needs a unit, under the old name or the native_ one."""
+    from homeassistant.components.water_heater import WaterHeaterEntity
+    from homeassistant.const import UnitOfTemperature
+
+    from custom_components.switcher_cloud.water_heater import SwitcherCloudWaterHeater
+
+    heater = SwitcherCloudWaterHeater(await _coordinator(hass, on=False), DID)
+    heater.hass = hass
+    native = hasattr(WaterHeaterEntity, "native_temperature_unit")
+    unit = heater.native_temperature_unit if native else heater.temperature_unit
+    assert unit == UnitOfTemperature.CELSIUS
+    assert heater._attr_native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert heater.capability_attributes["min_temp"] == 43.3   # HA's 110 °F default, in °C
+
+
+async def test_mix_panel_device_cannot_be_removed_while_in_the_account() -> None:
+    """F5: the lines are keyed DID_Ln, the device is identified by the bare DID."""
+    from types import SimpleNamespace
+
+    from custom_components.switcher_cloud import async_remove_config_entry_device
+
+    entry = SimpleNamespace(runtime_data=SimpleNamespace(data={
+        f"{DID}_L1": {"did": DID}, f"{DID}_L2": {"did": DID}, "ffff": {"did": "ffff"}}))
+
+    def removable(ident):
+        return async_remove_config_entry_device(
+            None, entry, SimpleNamespace(identifiers={(DOMAIN, ident)}))
+
+    assert await removable(DID) is False
+    assert await removable("ffff") is False
+    assert await removable("gone") is True

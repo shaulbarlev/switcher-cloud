@@ -13,7 +13,7 @@
     "custom_components.switcher_cloud.api"
   ],
   "requirements": [
-    "pycryptodome==3.23.0"
+    "pycryptodome>=3.23.0"
   ],
   "version": "1.0.7"
 }

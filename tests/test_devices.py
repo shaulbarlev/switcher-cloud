@@ -62,6 +62,12 @@ def test_onwall_remaining_from_live_bytes():
     assert st.on and st.remaining == 179 and st.secs_on == 1 and st.power_raw == 2670
 
 
+def test_onwall_remaining_above_18_hours():
+    # F6: auto shutdown goes up to 23:59, a u16 wraps at 18:12. 20 h = 72000 s
+    b = bytes.fromhex("0201000000000000006e0a00000000000000000000" + "40190100" + "01000000000000")
+    assert devices.parse_onwall(b).remaining == 72000
+
+
 def test_classify():
     assert devices.classify("0321")[0] is devices.Family.ON_WALL
     assert devices.classify("031F")[0] is devices.Family.BATH_HEATER
