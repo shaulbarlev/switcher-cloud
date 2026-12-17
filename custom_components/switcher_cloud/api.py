@@ -272,7 +272,8 @@ class SwitcherClient:
                   relation_id: bytes | None = None) -> int:
         """Send one packet; returns the serial used (for reply matching)."""
         s = self._sock
-        assert s is not None, "not connected"
+        if s is None:                      # close() can race in between the caller's check and this read
+            raise ConnectionError("not connected")
         wire = _aes_enc(body) if encrypted else body
         serial = self._next_serial()
         pkt = build_packet(cmd, wire, serial, self.session,
@@ -480,6 +481,8 @@ class SwitcherClient:
         if self._listener is None or not self._listener.is_alive():
             if self.auth_error:
                 raise self.auth_error
+            if self._stopping.is_set():
+                raise SwitcherApiError("client is stopped")
             self.start_listener()
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -628,6 +631,8 @@ class SwitcherClient:
         if self.auth_error:
             raise self.auth_error
         if self._listener is None or not self._listener.is_alive():
+            if self._stopping.is_set():
+                raise SwitcherApiError("client is stopped")
             self.start_listener()
         deadline = time.time() + timeout
         self._ready.wait(timeout=max(0.1, deadline - time.time()))

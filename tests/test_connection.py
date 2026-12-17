@@ -4,10 +4,11 @@ The client must notice on its own and reconnect, and the new session must
 answer requests again. Mirrors the overnight failure of 2026-10-11."""
 import socket
 import struct
+import sys
 import threading
 import time
 
-from test_devices import api  # noqa: E402  (shared loader)
+from test_devices import api, devices  # noqa: E402  (shared loader)
 
 LOGIN_OK = struct.pack("<ii", 0x1234, 42) + b"\x00" * 32
 
@@ -372,3 +373,35 @@ def test_login_that_never_answers_is_abandoned(monkeypatch):
     finally:
         c.stop_listener()
         cloud.stop.set()
+
+
+def test_raw_send_without_socket_raises_oserror():
+    # close() racing the heartbeat must surface as an OSError, not an AssertionError
+    c = _client(1)
+    try:
+        c._raw_send(0x1104, b"")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("expected ConnectionError")
+
+
+def test_stopped_client_does_not_restart_listener(monkeypatch):
+    # a request already running in an executor when the entry unloads must not
+    # bring the listener back (start_listener clears _stopping)
+    c = _client(1)
+    started = []
+    monkeypatch.setattr(c, "start_listener", lambda *a, **k: started.append(1))
+    # api.py is loaded standalone; let read_params' `from .devices import ...` resolve
+    monkeypatch.setattr(api, "__package__", "_pkg")
+    monkeypatch.setitem(sys.modules, "_pkg.devices", devices)
+    c.stop_listener()
+    for call in (lambda: c.request(0x1343, b"", timeout=1),
+                 lambda: c.read_params(b"", timeout=1)):
+        try:
+            call()
+        except api.SwitcherApiError:
+            pass
+        else:
+            raise AssertionError("expected SwitcherApiError")
+    assert started == []
